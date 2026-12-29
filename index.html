@@ -9,6 +9,7 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script src="spreadsheet.js"></script>
   <style>body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#0f172a; }</style>
 </head>
 <body>
@@ -22,6 +23,20 @@ const teamLabel = (team, idx) => `Team ${idx + 1}: ${team.name}`;
 // Per league by-laws the secretary fee is a flat rate per player per week, not per line.
 // Leagues saved before this change stored it as `secretaryRatePerLine`; read that as a fallback.
 const secFeePerPlayer = s => s.secretaryFeePerPlayer ?? s.secretaryRatePerLine ?? 0.60;
+
+// A player who quit in week N owes nothing from week N on. Payments before that still count.
+const activeInWeek = (p, w) => !p.quitWeek || w < p.quitWeek;
+const weeksExpected = (p, s) => p.quitWeek ? Math.min(s.numWeeks, p.quitWeek - 1) : s.numWeeks;
+
+// Loads a script once, on demand. A failed load can be retried.
+const loadedScripts = {};
+const loadScript = src => loadedScripts[src] ??= new Promise((resolve, reject) => {
+  const el = document.createElement('script');
+  el.src = src;
+  el.onload = resolve;
+  el.onerror = () => { delete loadedScripts[src]; el.remove(); reject(new Error('download failed, check your connection')); };
+  document.head.appendChild(el);
+});
 
 function NumberInput({ value, onChange, min, max, step, className }) {
   const [local, setLocal] = useState(String(value));
@@ -343,6 +358,8 @@ function LeagueView({ league, updateLeague, goBack, userId, syncing, syncErr }) 
   const [tab, setTab] = useState('weeks');
   const [selWeek, setSelWeek] = useState(1);
   const [showShare, setShowShare] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportErr, setExportErr] = useState('');
   const s = league.settings;
   const isOwner = league.ownerId === userId;
   const allPlayers = league.teams.flatMap((t, ti) => t.players.map(p => ({ ...p, teamName: teamLabel(t, ti), teamId: t.id })));
@@ -351,7 +368,7 @@ function LeagueView({ league, updateLeague, goBack, userId, syncing, syncErr }) 
 
   const getWeekData = (w) => {
     const pmts = league.weeklyPayments[`week_${w}`] || {};
-    const paid = paying.filter(p => pmts[p.id]);
+    const paid = paying.filter(p => pmts[p.id] && activeInWeek(p, w));
     const tot = paid.length * s.weeklyFeePerPlayer;
     const alley = paid.length * s.alleyFeePerPlayer;
     const sec = paid.length * secFeePerPlayer(s);
@@ -366,46 +383,42 @@ function LeagueView({ league, updateLeague, goBack, userId, syncing, syncErr }) 
     if (!pl || pl.isSubstitute) return;
     const key = `week_${wk}`;
     const cur = league.weeklyPayments[key] || {};
-    updateLeague({ weeklyPayments: { ...league.weeklyPayments, [key]: { ...cur, [pid]: !cur[pid] } } });
+    updateLeague({ weeklyPayments: { ...league.weeklyPayments, [key]: { ...cur, [pid]: !cur[pid], [`vac_${pid}`]: false } } });
+  };
+
+  // Vacation is stored beside the payment, not in it, so every "has this player paid" check stays a plain true/false.
+  const toggleVacation = (wk, pid) => {
+    const key = `week_${wk}`;
+    const cur = league.weeklyPayments[key] || {};
+    const vac = !cur[`vac_${pid}`];
+    updateLeague({ weeklyPayments: { ...league.weeklyPayments, [key]: { ...cur, [`vac_${pid}`]: vac, [pid]: vac ? false : !!cur[pid] } } });
   };
 
   const markAllPaid = (wk, paid) => {
     const key = `week_${wk}`;
-    const nw = {};
-    paying.forEach(p => { nw[p.id] = paid; });
+    // Vacation marks and players who already quit keep what they had.
+    const nw = { ...league.weeklyPayments[key] };
+    paying.forEach(p => { if (activeInWeek(p, wk) && !nw[`vac_${p.id}`]) nw[p.id] = paid; });
     updateLeague({ weeklyPayments: { ...league.weeklyPayments, [key]: nw } });
   };
 
-  const exportXLS = () => {
-    const esc = str => String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-    let h = '<html xmlns:x="urn:schemas-microsoft-com:office:excel"><head><meta charset="UTF-8"></head><body>';
-    h += `<h2>${esc(league.name)}</h2>`;
-    h += '<table border="1"><tr><th colspan="2" style="background:#f59e0b">League Settings</th></tr>';
-    h += `<tr><td>Start Date</td><td>${s.startDate}</td></tr><tr><td>Day</td><td>${s.dayOfWeek}</td></tr><tr><td>Teams</td><td>${league.teams.length}</td></tr><tr><td>Paying Players</td><td>${paying.length}</td></tr><tr><td>Substitutes</td><td>${subs.length}</td></tr><tr><td>Weeks</td><td>${s.numWeeks}</td></tr><tr><td>Weekly Fee</td><td>$${s.weeklyFeePerPlayer.toFixed(2)}</td></tr><tr><td>Alley Fee</td><td>$${s.alleyFeePerPlayer.toFixed(2)}</td></tr><tr><td>Lines/Wk</td><td>${s.linesPerWeek}</td></tr><tr><td>Secretary Fee</td><td>$${secFeePerPlayer(s).toFixed(2)}</td></tr><tr><th colspan="2" style="background:#f59e0b">Weekly Breakdown per Player</th></tr><tr><td>Collected</td><td>$${s.weeklyFeePerPlayer.toFixed(2)}</td></tr><tr><td>To Lanes</td><td>$${s.alleyFeePerPlayer.toFixed(2)}</td></tr><tr><td>Secretary</td><td>$${secFeePerPlayer(s).toFixed(2)}</td></tr><tr><td>To Prize Fund</td><td>$${(s.weeklyFeePerPlayer - s.alleyFeePerPlayer - secFeePerPlayer(s)).toFixed(2)}</td></tr></table><br/>`;
-    h += '<table border="1"><tr><th style="background:#f59e0b">Team</th><th style="background:#f59e0b">Player</th><th style="background:#f59e0b">Role</th>';
-    for (let w = 1; w <= s.numWeeks; w++) h += `<th style="background:#f59e0b">Wk ${w}</th>`;
-    h += '<th style="background:#f59e0b">Total Paid</th></tr>';
-    league.teams.forEach((team, ti) => {
-      const lbl = teamLabel(team, ti);
-      team.players.forEach(p => {
-        if (!p.name.trim()) return;
-        let tw = 0;
-        h += `<tr><td>${esc(lbl)}</td><td>${esc(p.name)}</td><td>${p.isSubstitute ? 'Sub' : 'Regular'}</td>`;
-        for (let w = 1; w <= s.numWeeks; w++) {
-          if (p.isSubstitute) h += '<td style="background:#e5e7eb">N/A</td>';
-          else { const pd = league.weeklyPayments[`week_${w}`]?.[p.id]; if (pd) tw++; h += `<td>${pd ? 'PAID' : ''}</td>`; }
-        }
-        h += `<td>${p.isSubstitute ? 'N/A' : '$' + (tw * s.weeklyFeePerPlayer).toFixed(2)}</td></tr>`;
-      });
-    });
-    h += '</table><br/><table border="1"><tr><th style="background:#f59e0b">Week</th><th style="background:#f59e0b">Paid</th><th style="background:#f59e0b">Collected</th><th style="background:#f59e0b">To Alley</th><th style="background:#f59e0b">Sec Pay</th><th style="background:#f59e0b">Prize Pool</th></tr>';
-    for (let w = 1; w <= s.numWeeks; w++) { const d = getWeekData(w); h += `<tr><td>Week ${w}</td><td>${d.paidCount}</td><td>$${d.totalCollected.toFixed(2)}</td><td>$${d.owedToAlley.toFixed(2)}</td><td>$${d.secretaryPay.toFixed(2)}</td><td>$${d.prizePool.toFixed(2)}</td></tr>`; }
-    h += `<tr style="font-weight:bold;background:#fef3c7"><td>TOTAL</td><td></td><td>$${seasonTotals.totalCollected.toFixed(2)}</td><td>$${seasonTotals.owedToAlley.toFixed(2)}</td><td>$${seasonTotals.secretaryPay.toFixed(2)}</td><td>$${seasonTotals.prizePool.toFixed(2)}</td></tr></table></body></html>`;
-    const blob = new Blob([h], { type: 'application/vnd.ms-excel' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = `${league.name.replace(/[^a-z0-9]/gi,'_')}_${new Date().toISOString().split('T')[0]}.xls`;
-    document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+  const exportXLSX = async () => {
+    setExporting(true); setExportErr('');
+    try {
+      await loadScript('vendor/exceljs-4.4.0.min.js');
+      const wb = window.buildLeagueWorkbook(window.ExcelJS, league, secFeePerPlayer(s));
+      const blob = new Blob([await wb.xlsx.writeBuffer()], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const now = new Date();
+      const day = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(x => String(x).padStart(2, '0')).join('-');
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = `${league.name.replace(/[^a-z0-9]/gi,'_')}_${day}.xlsx`;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (e) {
+      setExportErr('Could not create the spreadsheet: ' + e.message);
+    }
+    setExporting(false);
   };
 
   const cwData = getWeekData(selWeek);
@@ -429,10 +442,11 @@ function LeagueView({ league, updateLeague, goBack, userId, syncing, syncErr }) 
           </div>
           <div className="flex gap-2">
             {isOwner && <button onClick={() => setShowShare(true)} className="bg-blue-600 hover:bg-blue-500 text-white font-bold px-4 py-2 rounded-lg flex items-center gap-2"><IconShare size="w-5 h-5" /> Share</button>}
-            <button onClick={exportXLS} className="bg-green-600 hover:bg-green-500 text-white font-bold px-4 py-2 rounded-lg flex items-center gap-2"><IconDownload size="w-5 h-5" /> XLS</button>
+            <button disabled={exporting} onClick={exportXLSX} className="bg-green-600 hover:bg-green-500 disabled:opacity-50 text-white font-bold px-4 py-2 rounded-lg flex items-center gap-2"><IconDownload size="w-5 h-5" /> {exporting ? 'Building...' : 'Excel'}</button>
           </div>
         </div>
         {syncErr && <div className="bg-red-900/50 border border-red-700 text-red-200 rounded-lg p-3 mb-4 text-sm">{syncErr}</div>}
+        {exportErr && <div className="bg-red-900/50 border border-red-700 text-red-200 rounded-lg p-3 mb-4 text-sm">{exportErr}</div>}
         <div className="flex gap-1 mb-6 border-b border-slate-700 overflow-x-auto">
           {tabs.map(t => (
             <button key={t.id} onClick={() => setTab(t.id)} className={`flex items-center gap-2 px-4 py-3 font-semibold whitespace-nowrap transition-colors ${tab === t.id ? 'text-amber-500 border-b-2 border-amber-500' : 'text-slate-400 hover:text-white'}`}>
@@ -440,7 +454,7 @@ function LeagueView({ league, updateLeague, goBack, userId, syncing, syncErr }) 
             </button>
           ))}
         </div>
-        {tab === 'weeks' && <WeeksTab league={league} selWeek={selWeek} setSelWeek={setSelWeek} paying={paying} subs={subs} cwPmts={cwPmts} cwData={cwData} seasonTotals={seasonTotals} togglePayment={togglePayment} markAllPaid={markAllPaid} getWeekData={getWeekData} />}
+        {tab === 'weeks' && <WeeksTab league={league} selWeek={selWeek} setSelWeek={setSelWeek} paying={paying} subs={subs} cwPmts={cwPmts} cwData={cwData} seasonTotals={seasonTotals} togglePayment={togglePayment} toggleVacation={toggleVacation} markAllPaid={markAllPaid} getWeekData={getWeekData} />}
         {tab === 'roster' && <RosterTab league={league} updateLeague={updateLeague} />}
         {tab === 'settings' && <SettingsTab league={league} updateLeague={updateLeague} />}
         {tab === 'reports' && <ReportsTab league={league} paying={paying} subs={subs} seasonTotals={seasonTotals} getWeekData={getWeekData} />}
@@ -509,7 +523,7 @@ function ShareModal({ league, onClose }) {
 }
 
 // ── Weeks Tab ─────────────────────────────────────────────────────────────────
-function WeeksTab({ league, selWeek, setSelWeek, paying, subs, cwPmts, cwData, seasonTotals, togglePayment, markAllPaid, getWeekData }) {
+function WeeksTab({ league, selWeek, setSelWeek, paying, subs, cwPmts, cwData, seasonTotals, togglePayment, toggleVacation, markAllPaid, getWeekData }) {
   const s = league.settings;
   if (paying.length === 0) return (
     <div className="bg-slate-800 rounded-xl p-12 text-center border border-slate-700">
@@ -522,7 +536,7 @@ function WeeksTab({ league, selWeek, setSelWeek, paying, subs, cwPmts, cwData, s
   const subByTeam = {};
   league.teams.forEach((t, ti) => {
     const lbl = teamLabel(t, ti);
-    const py = t.players.filter(p => p.name.trim() && !p.isSubstitute);
+    const py = t.players.filter(p => p.name.trim() && !p.isSubstitute && activeInWeek(p, selWeek));
     const sb = t.players.filter(p => p.name.trim() && p.isSubstitute);
     if (py.length) payByTeam[lbl] = py;
     if (sb.length) subByTeam[lbl] = sb;
@@ -540,7 +554,7 @@ function WeeksTab({ league, selWeek, setSelWeek, paying, subs, cwPmts, cwData, s
         </div>
       </div>
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <div className="bg-slate-800 rounded-xl p-4 border border-slate-700"><p className="text-slate-400 text-sm">Week {selWeek} Collected</p><p className="text-2xl font-bold text-white">${cwData.totalCollected.toFixed(2)}</p><p className="text-xs text-slate-500">{cwData.paidCount} of {paying.length} paid</p></div>
+        <div className="bg-slate-800 rounded-xl p-4 border border-slate-700"><p className="text-slate-400 text-sm">Week {selWeek} Collected</p><p className="text-2xl font-bold text-white">${cwData.totalCollected.toFixed(2)}</p><p className="text-xs text-slate-500">{cwData.paidCount} of {paying.filter(p => activeInWeek(p, selWeek)).length} paid</p></div>
         <div className="bg-slate-800 rounded-xl p-4 border border-slate-700"><p className="text-slate-400 text-sm">Owed to Alley</p><p className="text-2xl font-bold text-red-400">${cwData.owedToAlley.toFixed(2)}</p></div>
         <div className="bg-slate-800 rounded-xl p-4 border border-slate-700"><p className="text-slate-400 text-sm">Secretary Pay</p><p className="text-2xl font-bold text-blue-400">${cwData.secretaryPay.toFixed(2)}</p></div>
         <div className="bg-slate-800 rounded-xl p-4 border border-slate-700"><p className="text-slate-400 text-sm">Prize Pool Added</p><p className="text-2xl font-bold text-green-400">${cwData.prizePool.toFixed(2)}</p></div>
@@ -563,13 +577,17 @@ function WeeksTab({ league, selWeek, setSelWeek, paying, subs, cwPmts, cwData, s
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {players.map(pl => {
                   const isPaid = cwPmts[pl.id];
+                  const isVac = !isPaid && cwPmts[`vac_${pl.id}`];
                   return (
-                    <button key={pl.id} onClick={() => togglePayment(selWeek, pl.id)} className={`flex items-center justify-between p-3 rounded-lg border-2 transition-all ${isPaid ? 'bg-green-900/50 border-green-600 text-white' : 'bg-slate-700 border-slate-600 text-slate-300 hover:border-slate-500'}`}>
+                    <div key={pl.id} className="flex gap-2">
+                    <button onClick={() => togglePayment(selWeek, pl.id)} className={`flex-1 min-w-0 flex items-center justify-between p-3 rounded-lg border-2 transition-all ${isPaid ? 'bg-green-900/50 border-green-600 text-white' : 'bg-slate-700 border-slate-600 text-slate-300 hover:border-slate-500'}`}>
                       <span className="font-medium text-left">{pl.name}</span>
                       <div className={`w-8 h-8 rounded-full flex items-center justify-center ${isPaid ? 'bg-green-500' : 'bg-slate-600'}`}>
                         {isPaid ? <IconCheck size="w-5 h-5 text-white" /> : <IconX size="w-5 h-5 text-slate-400" />}
                       </div>
                     </button>
+                    <button onClick={() => toggleVacation(selWeek, pl.id)} title="On vacation this week" className={`px-3 rounded-lg border-2 text-xs font-bold ${isVac ? 'bg-blue-900/60 border-blue-500 text-blue-200' : 'bg-slate-700 border-slate-600 text-slate-500 hover:border-slate-500'}`}>VAC</button>
+                    </div>
                   );
                 })}
               </div>
@@ -618,12 +636,17 @@ function RosterTab({ league, updateLeague }) {
       let changed = false;
       Object.entries(league.weeklyPayments).forEach(([wk, wd]) => {
         const cw = {};
-        Object.entries(wd).forEach(([p2, v]) => { if (p2 !== pid) cw[p2] = v; else changed = true; });
+        Object.entries(wd).forEach(([p2, v]) => { if (p2 !== pid && p2 !== `vac_${pid}`) cw[p2] = v; else changed = true; });
         cp[wk] = cw;
       });
       if (changed) updateLeague({ weeklyPayments: cp });
     }
   };
+
+  const updField = (tid, pid, field, value) => { setLocalTeams(p => p.map(t => t.id === tid ? { ...t, players: t.players.map(pl => pl.id === pid ? { ...pl, [field]: value } : pl) } : t)); dirty(tid); };
+  const digits = (str, max) => { const n = Math.min(max, parseInt(str.replace(/\D/g, ''), 10)); return n > 0 ? n : null; };
+  // One captain per team.
+  const toggleCaptain = (tid, pid) => { setLocalTeams(p => p.map(t => t.id === tid ? { ...t, players: t.players.map(pl => ({ ...pl, isCaptain: pl.id === pid && !pl.isCaptain })) } : t)); dirty(tid); };
 
   const saveTeam = async (id) => {
     const teams = league.teams.map(t => { const loc = localTeams.find(lt => lt.id === id); return t.id === id && loc ? loc : t; });
@@ -640,7 +663,7 @@ function RosterTab({ league, updateLeague }) {
     if (!t || !window.confirm(`Remove "${teamLabel(t, league.teams.findIndex(x => x.id === id))}" and all its players?`)) return;
     const rmIds = t.players.map(p => p.id);
     const cp = {};
-    Object.entries(league.weeklyPayments).forEach(([wk, wd]) => { const cw = {}; Object.entries(wd).forEach(([p, v]) => { if (!rmIds.includes(p)) cw[p] = v; }); cp[wk] = cw; });
+    Object.entries(league.weeklyPayments).forEach(([wk, wd]) => { const cw = {}; Object.entries(wd).forEach(([p, v]) => { if (!rmIds.includes(p.replace(/^vac_/, ''))) cw[p] = v; }); cp[wk] = cw; });
     await updateLeague({ teams: league.teams.filter(t => t.id !== id), weeklyPayments: cp });
   };
   const addPlayer = (tid) => {
@@ -672,7 +695,7 @@ function RosterTab({ league, updateLeague }) {
         </div>
       </div>
       <div className="bg-blue-900/30 rounded-xl p-3 border border-blue-800 text-sm text-blue-200">
-        <strong>Substitutes never pay.</strong> Check "Sub" to exclude a player from all payment tracking.
+        <strong>Substitutes never pay.</strong> Check "Sub" to exclude a player from all payment tracking. If a player quits, enter the week under "Quit wk" instead of removing them, so the money they already paid stays in your totals.
       </div>
       {localTeams.length === 0 && <div className="bg-slate-800 rounded-xl p-12 text-center border border-slate-700"><p className="text-slate-400 text-lg">No teams yet. Click "Add Team" to get started.</p></div>}
       {localTeams.map((team, ti) => {
@@ -707,9 +730,15 @@ function RosterTab({ league, updateLeague }) {
                 : (
                   <div className="space-y-2">
                     {team.players.map((pl, pi) => (
-                      <div key={pl.id} className={`flex items-center gap-2 ${pl.isSubstitute ? 'opacity-70' : ''}`}>
+                      <div key={pl.id} className={`flex flex-wrap md:flex-nowrap items-center gap-2 ${pl.isSubstitute ? 'opacity-70' : ''}`}>
                         <span className="text-slate-500 text-sm w-6 text-right shrink-0">{pi + 1}.</span>
-                        <input type="text" value={pl.name} onChange={e => updPlayer(team.id, pl.id, e.target.value)} placeholder="Player name" className="flex-1 bg-slate-700 text-white rounded-lg px-3 py-2 border border-slate-600 focus:border-amber-500 focus:outline-none min-w-0" />
+                        <input type="text" value={pl.name} onChange={e => updPlayer(team.id, pl.id, e.target.value)} placeholder="Player name" className="flex-1 bg-slate-700 text-white rounded-lg px-3 py-2 border border-slate-600 focus:border-amber-500 focus:outline-none min-w-[70%] md:min-w-0" />
+                        <input type="text" inputMode="numeric" value={pl.average ?? ''} onChange={e => updField(team.id, pl.id, 'average', digits(e.target.value, 300))} placeholder="Avg" title="Bowling average" className="w-16 bg-slate-700 text-white rounded-lg px-2 py-2 border border-slate-600 focus:border-amber-500 focus:outline-none shrink-0" />
+                        {!pl.isSubstitute && <input type="text" inputMode="numeric" value={pl.quitWeek ?? ''} onChange={e => updField(team.id, pl.id, 'quitWeek', digits(e.target.value, league.settings.numWeeks))} placeholder="Quit wk" title="Week this player quit. Leave blank if still bowling." className="w-20 bg-slate-700 text-white rounded-lg px-2 py-2 border border-slate-600 focus:border-amber-500 focus:outline-none shrink-0" />}
+                        <label className={`flex items-center gap-1 rounded-lg px-3 py-2 border cursor-pointer shrink-0 ${pl.isCaptain ? 'bg-sky-900/60 border-sky-500' : 'bg-slate-700 border-slate-600 hover:bg-slate-600'}`}>
+                          <input type="checkbox" checked={!!pl.isCaptain} onChange={() => toggleCaptain(team.id, pl.id)} className="w-4 h-4" />
+                          <span className={`text-sm font-semibold ${pl.isCaptain ? 'text-sky-300' : 'text-slate-300'}`}>Capt</span>
+                        </label>
                         <label className={`flex items-center gap-1 rounded-lg px-3 py-2 border cursor-pointer shrink-0 ${pl.isSubstitute ? 'bg-blue-900/60 border-blue-500' : 'bg-slate-700 border-slate-600 hover:bg-slate-600'}`}>
                           <input type="checkbox" checked={pl.isSubstitute} onChange={() => toggleSub(team.id, pl.id)} className="w-4 h-4" />
                           <span className={`text-sm font-semibold ${pl.isSubstitute ? 'text-blue-300' : 'text-slate-300'}`}>Sub</span>
@@ -745,6 +774,9 @@ function SettingsTab({ league, updateLeague }) {
   const s = league.settings;
   const [localName, setLocalName] = useState(league.name);
   const upd = (k, v) => updateLeague({ settings: { ...s, [k]: v } });
+  const sched = window.leagueSchedule(s);
+  const nightDates = sched.nights.filter(n => n.date).map(n => n.date.toISOString().slice(0, 10));
+  const updOff = (i, patch) => upd('offNights', sched.offNights.map((o, j) => j === i ? { ...o, ...patch } : o));
   const days = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
   return (
     <div className="space-y-4">
@@ -763,6 +795,28 @@ function SettingsTab({ league, updateLeague }) {
             <div><label className="block text-slate-300 text-sm font-semibold mb-1">Day of Week</label><select value={s.dayOfWeek} onChange={e => upd('dayOfWeek', e.target.value)} className="w-full bg-slate-700 text-white rounded-lg px-3 py-2 border border-slate-600 focus:border-amber-500 focus:outline-none">{days.map(d => <option key={d} value={d}>{d}</option>)}</select></div>
           </div>
         </div>
+      </div>
+      <div className="bg-slate-800 rounded-xl p-5 border border-slate-700">
+        <h3 className="text-xl font-bold text-white mb-1">Season Schedule</h3>
+        <p className="text-slate-400 text-sm mb-4">Sets the dates and colors on your Excel download. Off nights don't count as a week.{nightDates.length > 0 && ` Last night: ${nightDates[nightDates.length - 1]}.`}</p>
+        <label className="block text-slate-300 text-sm font-semibold mb-1">Off Nights (no bowling)</label>
+        <div className="space-y-2 mb-2">
+          {sched.offNights.map((o, i) => (
+            <div key={`${i}_${o.date}_${o.label}`} className="flex flex-wrap items-center gap-2">
+              <input type="date" defaultValue={o.date} onBlur={e => { if (e.target.value !== o.date) updOff(i, { date: e.target.value }); }} className="bg-slate-700 text-white rounded-lg px-3 py-2 border border-slate-600 focus:border-amber-500 focus:outline-none" />
+              <input type="text" defaultValue={o.label} onBlur={e => { if (e.target.value !== o.label) updOff(i, { label: e.target.value }); }} placeholder="Holiday name" className="flex-1 min-w-0 bg-slate-700 text-white rounded-lg px-3 py-2 border border-slate-600 focus:border-amber-500 focus:outline-none" />
+              <button onClick={() => upd('offNights', sched.offNights.filter((_, j) => j !== i))} className="bg-red-900 hover:bg-red-800 text-white px-2 py-2 rounded-lg shrink-0"><IconX size="w-4 h-4" /></button>
+              {o.date && !nightDates.includes(o.date) && <span className="w-full text-xs text-amber-400">Not a league night, so it won't show on the download.</span>}
+            </div>
+          ))}
+        </div>
+        <button onClick={() => upd('offNights', [...sched.offNights, { date: '', label: '' }])} className="bg-slate-700 hover:bg-slate-600 text-amber-400 border border-slate-600 px-3 py-1 rounded-lg text-sm flex items-center gap-1 font-semibold mb-4"><IconPlus size="w-4 h-4" /> Add Off Night</button>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {[['firstHalfWeek', '1st Half Ends (week)'], ['secondHalfWeek', '2nd Half Ends (week)'], ['rollOffWeek', 'Roll Off (week)']].map(([k, label]) => (
+            <div key={k}><label className="block text-slate-300 text-sm font-semibold mb-1">{label}</label><NumberInput value={sched[k]} min={0} max={s.numWeeks} onChange={v => { if (v !== sched[k]) upd(k, v); }} className="w-full bg-slate-700 text-white rounded-lg px-3 py-2 border border-slate-600 focus:border-amber-500 focus:outline-none" /></div>
+          ))}
+        </div>
+        <p className="text-xs text-slate-500 mt-1">Enter 0 for any your league doesn't use.</p>
       </div>
       <div className="bg-slate-800/50 rounded-xl p-4 border border-slate-700 text-sm text-slate-400">
         <span className="text-amber-500 font-semibold">Teams and players</span> are managed on the <span className="text-white font-semibold">Team Roster</span> tab.
@@ -809,11 +863,12 @@ function ReportsTab({ league, paying, subs, seasonTotals, getWeekData }) {
 
   const playerStats = paying.map(p => {
     let weeksPaid = 0;
-    for (let w = 1; w <= s.numWeeks; w++) {
+    const expectedWeeks = weeksExpected(p, s);
+    for (let w = 1; w <= expectedWeeks; w++) {
       if (league.weeklyPayments[`week_${w}`]?.[p.id]) weeksPaid++;
     }
-    const weeksMissed = s.numWeeks - weeksPaid;
-    return { id: p.id, name: p.name, team: p.teamName, weeksPaid, weeksMissed, totalPaid: weeksPaid * s.weeklyFeePerPlayer, totalOwed: weeksMissed * s.weeklyFeePerPlayer, completionRate: s.numWeeks > 0 ? Math.round((weeksPaid / s.numWeeks) * 100) : 0 };
+    const weeksMissed = expectedWeeks - weeksPaid;
+    return { id: p.id, name: p.name, team: p.teamName, weeksPaid, expectedWeeks, weeksMissed, totalPaid: weeksPaid * s.weeklyFeePerPlayer, totalOwed: weeksMissed * s.weeklyFeePerPlayer, completionRate: expectedWeeks > 0 ? Math.round((weeksPaid / expectedWeeks) * 100) : 0 };
   });
 
   const sorted = [...playerStats].sort((a, b) => {
@@ -830,14 +885,14 @@ function ReportsTab({ league, paying, subs, seasonTotals, getWeekData }) {
     const lbl = teamLabel(team, ti);
     const tp = team.players.filter(p => p.name.trim() && !p.isSubstitute);
     let collected = 0, expected = 0;
-    tp.forEach(p => { for (let w = 1; w <= s.numWeeks; w++) { expected += s.weeklyFeePerPlayer; if (league.weeklyPayments[`week_${w}`]?.[p.id]) collected += s.weeklyFeePerPlayer; } });
+    tp.forEach(p => { for (let w = 1; w <= weeksExpected(p, s); w++) { expected += s.weeklyFeePerPlayer; if (league.weeklyPayments[`week_${w}`]?.[p.id]) collected += s.weeklyFeePerPlayer; } });
     return { name: lbl, playerCount: tp.length, subCount: team.players.filter(p => p.name.trim() && p.isSubstitute).length, collected, expected, rate: expected > 0 ? Math.round((collected / expected) * 100) : 0 };
   }).filter(t => t.playerCount > 0);
 
   const latestWeek = (() => { for (let w = s.numWeeks; w >= 1; w--) { if (getWeekData(w).paidCount > 0) return w; } return 1; })();
-  const unpaid = paying.filter(p => !league.weeklyPayments[`week_${latestWeek}`]?.[p.id]);
+  const unpaid = paying.filter(p => activeInWeek(p, latestWeek) && !league.weeklyPayments[`week_${latestWeek}`]?.[p.id]);
   const weeksWithData = Array.from({ length: s.numWeeks }, (_, i) => getWeekData(i + 1)).filter(d => d.paidCount > 0).length;
-  const totalExpected = paying.length * weeksWithData * s.weeklyFeePerPlayer;
+  const totalExpected = paying.reduce((sum, p) => sum + Math.min(weeksWithData, weeksExpected(p, s)), 0) * s.weeklyFeePerPlayer;
   const collectionRate = totalExpected > 0 ? Math.round((seasonTotals.totalCollected / totalExpected) * 100) : 0;
 
   const reportBtns = ['season','players','teams','weekly','missing'];
@@ -914,7 +969,7 @@ function ReportsTab({ league, paying, subs, seasonTotals, getWeekData }) {
                         </td>
                         <td className="px-4 py-3 text-right text-green-400 font-semibold">${p.totalPaid.toFixed(2)}</td>
                         <td className="px-4 py-3 text-right">{p.totalOwed > 0 ? <span className="text-red-400 font-semibold">${p.totalOwed.toFixed(2)}</span> : <span className="text-slate-500">—</span>}</td>
-                        <td className="px-4 py-3 text-center text-slate-300">{p.weeksPaid}/{s.numWeeks}</td>
+                        <td className="px-4 py-3 text-center text-slate-300">{p.weeksPaid}/{p.expectedWeeks}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -923,7 +978,7 @@ function ReportsTab({ league, paying, subs, seasonTotals, getWeekData }) {
                       <td className="px-4 py-3 text-white" colSpan="3">Totals</td>
                       <td className="px-4 py-3 text-right text-green-400">${playerStats.reduce((a, p) => a + p.totalPaid, 0).toFixed(2)}</td>
                       <td className="px-4 py-3 text-right text-red-400">${playerStats.reduce((a, p) => a + p.totalOwed, 0).toFixed(2)}</td>
-                      <td className="px-4 py-3 text-center text-slate-300">{playerStats.reduce((a, p) => a + p.weeksPaid, 0)}/{paying.length * s.numWeeks}</td>
+                      <td className="px-4 py-3 text-center text-slate-300">{playerStats.reduce((a, p) => a + p.weeksPaid, 0)}/{playerStats.reduce((a, p) => a + p.expectedWeeks, 0)}</td>
                     </tr>
                   </tfoot>
                 </table>
