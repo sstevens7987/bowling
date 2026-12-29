@@ -133,6 +133,7 @@
           else if (hasQuit) { v = 'N/A'; fill = YELLOW; }
           else if (x.off) v = 'N/A';
           else if (p.isSubstitute) { v = 'N/A'; fill = fill || GREY; }
+          else if (p.startWeek && x.week < p.startWeek) v = null; // not on the team yet
           else if (wkData[p.id]) { v = fee; weeksPaid++; paidPerNight[i]++; }
           else if (wkData[`vac_${p.id}`]) v = 'VAC';
           put(ws, `${wk(i)}${r}`, v, { fill, bold, align: 'center' });

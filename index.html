@@ -24,9 +24,10 @@ const teamLabel = (team, idx) => `Team ${idx + 1}: ${team.name}`;
 // Leagues saved before this change stored it as `secretaryRatePerLine`; read that as a fallback.
 const secFeePerPlayer = s => s.secretaryFeePerPlayer ?? s.secretaryRatePerLine ?? 0.60;
 
-// A player who quit in week N owes nothing from week N on. Payments before that still count.
-const activeInWeek = (p, w) => !p.quitWeek || w < p.quitWeek;
-const weeksExpected = (p, s) => p.quitWeek ? Math.min(s.numWeeks, p.quitWeek - 1) : s.numWeeks;
+// A player bowls from their start week (blank means week 1) until the week they quit.
+const activeInWeek = (p, w) => (!p.startWeek || w >= p.startWeek) && (!p.quitWeek || w < p.quitWeek);
+// Vacation weeks are not owed.
+const owesWeek = (league, p, w) => activeInWeek(p, w) && !league.weeklyPayments[`week_${w}`]?.[`vac_${p.id}`];
 
 // Loads a script once, on demand. A failed load can be retried.
 const loadedScripts = {};
@@ -554,7 +555,7 @@ function WeeksTab({ league, selWeek, setSelWeek, paying, subs, cwPmts, cwData, s
         </div>
       </div>
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <div className="bg-slate-800 rounded-xl p-4 border border-slate-700"><p className="text-slate-400 text-sm">Week {selWeek} Collected</p><p className="text-2xl font-bold text-white">${cwData.totalCollected.toFixed(2)}</p><p className="text-xs text-slate-500">{cwData.paidCount} of {paying.filter(p => activeInWeek(p, selWeek)).length} paid</p></div>
+        <div className="bg-slate-800 rounded-xl p-4 border border-slate-700"><p className="text-slate-400 text-sm">Week {selWeek} Collected</p><p className="text-2xl font-bold text-white">${cwData.totalCollected.toFixed(2)}</p><p className="text-xs text-slate-500">{cwData.paidCount} of {paying.filter(p => owesWeek(league, p, selWeek)).length} paid</p></div>
         <div className="bg-slate-800 rounded-xl p-4 border border-slate-700"><p className="text-slate-400 text-sm">Owed to Alley</p><p className="text-2xl font-bold text-red-400">${cwData.owedToAlley.toFixed(2)}</p></div>
         <div className="bg-slate-800 rounded-xl p-4 border border-slate-700"><p className="text-slate-400 text-sm">Secretary Pay</p><p className="text-2xl font-bold text-blue-400">${cwData.secretaryPay.toFixed(2)}</p></div>
         <div className="bg-slate-800 rounded-xl p-4 border border-slate-700"><p className="text-slate-400 text-sm">Prize Pool Added</p><p className="text-2xl font-bold text-green-400">${cwData.prizePool.toFixed(2)}</p></div>
@@ -695,7 +696,7 @@ function RosterTab({ league, updateLeague }) {
         </div>
       </div>
       <div className="bg-blue-900/30 rounded-xl p-3 border border-blue-800 text-sm text-blue-200">
-        <strong>Substitutes never pay.</strong> Check "Sub" to exclude a player from all payment tracking. If a player quits, enter the week under "Quit wk" instead of removing them, so the money they already paid stays in your totals.
+        <strong>Substitutes never pay.</strong> Check "Sub" to exclude a player from all payment tracking. If a player quits, enter the week under "Quit wk" instead of removing them, so the money they already paid stays in your totals. If someone joins midseason, enter their first week under "Start wk" so they don't owe for earlier weeks.
       </div>
       {localTeams.length === 0 && <div className="bg-slate-800 rounded-xl p-12 text-center border border-slate-700"><p className="text-slate-400 text-lg">No teams yet. Click "Add Team" to get started.</p></div>}
       {localTeams.map((team, ti) => {
@@ -734,6 +735,7 @@ function RosterTab({ league, updateLeague }) {
                         <span className="text-slate-500 text-sm w-6 text-right shrink-0">{pi + 1}.</span>
                         <input type="text" value={pl.name} onChange={e => updPlayer(team.id, pl.id, e.target.value)} placeholder="Player name" className="flex-1 bg-slate-700 text-white rounded-lg px-3 py-2 border border-slate-600 focus:border-amber-500 focus:outline-none min-w-[70%] md:min-w-0" />
                         <input type="text" inputMode="numeric" value={pl.average ?? ''} onChange={e => updField(team.id, pl.id, 'average', digits(e.target.value, 300))} placeholder="Avg" title="Bowling average" className="w-16 bg-slate-700 text-white rounded-lg px-2 py-2 border border-slate-600 focus:border-amber-500 focus:outline-none shrink-0" />
+                        {!pl.isSubstitute && <input type="text" inputMode="numeric" value={pl.startWeek ?? ''} onChange={e => updField(team.id, pl.id, 'startWeek', digits(e.target.value, league.settings.numWeeks))} placeholder="Start wk" title="First week this player bowls. Leave blank if they started in week 1." className="w-20 bg-slate-700 text-white rounded-lg px-2 py-2 border border-slate-600 focus:border-amber-500 focus:outline-none shrink-0" />}
                         {!pl.isSubstitute && <input type="text" inputMode="numeric" value={pl.quitWeek ?? ''} onChange={e => updField(team.id, pl.id, 'quitWeek', digits(e.target.value, league.settings.numWeeks))} placeholder="Quit wk" title="Week this player quit. Leave blank if still bowling." className="w-20 bg-slate-700 text-white rounded-lg px-2 py-2 border border-slate-600 focus:border-amber-500 focus:outline-none shrink-0" />}
                         <label className={`flex items-center gap-1 rounded-lg px-3 py-2 border cursor-pointer shrink-0 ${pl.isCaptain ? 'bg-sky-900/60 border-sky-500' : 'bg-slate-700 border-slate-600 hover:bg-slate-600'}`}>
                           <input type="checkbox" checked={!!pl.isCaptain} onChange={() => toggleCaptain(team.id, pl.id)} className="w-4 h-4" />
@@ -867,9 +869,10 @@ function ReportsTab({ league, paying, subs, seasonTotals, getWeekData }) {
   const weeksElapsed = window.leagueSchedule(s).nights.filter(n => !n.off && (!n.date || n.date.getTime() <= today)).length;
 
   const playerStats = paying.map(p => {
-    let weeksPaid = 0, weeksMissed = 0;
-    const expectedWeeks = weeksExpected(p, s);
-    for (let w = 1; w <= expectedWeeks; w++) {
+    let expectedWeeks = 0, weeksPaid = 0, weeksMissed = 0;
+    for (let w = 1; w <= s.numWeeks; w++) {
+      if (!owesWeek(league, p, w)) continue;
+      expectedWeeks++;
       if (league.weeklyPayments[`week_${w}`]?.[p.id]) weeksPaid++;
       else if (w <= weeksElapsed) weeksMissed++;
     }
@@ -890,14 +893,15 @@ function ReportsTab({ league, paying, subs, seasonTotals, getWeekData }) {
     const lbl = teamLabel(team, ti);
     const tp = team.players.filter(p => p.name.trim() && !p.isSubstitute);
     let collected = 0, expected = 0;
-    tp.forEach(p => { for (let w = 1; w <= weeksExpected(p, s); w++) { expected += s.weeklyFeePerPlayer; if (league.weeklyPayments[`week_${w}`]?.[p.id]) collected += s.weeklyFeePerPlayer; } });
+    tp.forEach(p => { for (let w = 1; w <= s.numWeeks; w++) { if (!owesWeek(league, p, w)) continue; expected += s.weeklyFeePerPlayer; if (league.weeklyPayments[`week_${w}`]?.[p.id]) collected += s.weeklyFeePerPlayer; } });
     return { name: lbl, playerCount: tp.length, subCount: team.players.filter(p => p.name.trim() && p.isSubstitute).length, collected, expected, rate: expected > 0 ? Math.round((collected / expected) * 100) : 0 };
   }).filter(t => t.playerCount > 0);
 
   const latestWeek = weeksElapsed;
-  const unpaid = latestWeek === 0 ? [] : paying.filter(p => activeInWeek(p, latestWeek) && !league.weeklyPayments[`week_${latestWeek}`]?.[p.id]);
-  const weeksWithData = Array.from({ length: s.numWeeks }, (_, i) => getWeekData(i + 1)).filter(d => d.paidCount > 0).length;
-  const totalExpected = paying.reduce((sum, p) => sum + Math.min(weeksWithData, weeksExpected(p, s)), 0) * s.weeklyFeePerPlayer;
+  const unpaid = latestWeek === 0 ? [] : paying.filter(p => owesWeek(league, p, latestWeek) && !league.weeklyPayments[`week_${latestWeek}`]?.[p.id]);
+  const trackedWeeks = Array.from({ length: s.numWeeks }, (_, i) => i + 1).filter(w => getWeekData(w).paidCount > 0);
+  const weeksWithData = trackedWeeks.length;
+  const totalExpected = trackedWeeks.reduce((sum, w) => sum + paying.filter(p => owesWeek(league, p, w)).length, 0) * s.weeklyFeePerPlayer;
   const collectionRate = totalExpected > 0 ? Math.round((seasonTotals.totalCollected / totalExpected) * 100) : 0;
 
   const reportBtns = ['season','players','teams','weekly','missing'];
